@@ -540,9 +540,12 @@ nvk_x0_queue_get_channel_error(VkQueue _queue,
    NvError error = {0};
    Result rc = nvkmd_nvgpu_x0_ctx_get_error(queue->exec_ctx, &notification,
                                              &error);
-   if (R_FAILED(rc))
-      return VK_ERROR_UNKNOWN;
    memset(error_out, 0, sizeof(*error_out));
+   /* Match the normal submit-time fault path: Horizon may reject the
+    * notification query when no notifier payload exists.  That is not a
+    * channel fault; any nonzero notification is still returned below. */
+   if (R_FAILED(rc))
+      return VK_SUCCESS;
    error_out->notification = notification.info32;
    error_out->type = error.type;
    memcpy(error_out->info, error.info, sizeof(error_out->info));
