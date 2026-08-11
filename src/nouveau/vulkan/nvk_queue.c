@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 #include "nvk_queue.h"
+#ifdef __SWITCH__
+#include "nvk_x0_interop.h"
+#include "nvkmd/nvgpu/nvkmd_nvgpu.h"
+#endif
 
 #include "nvk_buffer.h"
 #include "nvk_cmd_buffer.h"
@@ -490,3 +494,58 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
    vk_queue_finish(&queue->vk);
    vk_free(&dev->vk.alloc, queue);
 }
+
+#ifdef __SWITCH__
+VkResult
+nvk_x0_queue_wait_nv_fence(VkQueue _queue, const NvFence *fence)
+{
+   VK_FROM_HANDLE(vk_queue, vk_queue, _queue);
+   struct nvk_queue *queue = container_of(vk_queue, struct nvk_queue, vk);
+   if (queue == NULL || queue->exec_ctx == NULL)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   return nvkmd_nvgpu_x0_ctx_wait_nv_fence(queue->exec_ctx,
+                                            &queue->vk.base, fence);
+}
+
+VkResult
+nvk_x0_queue_get_last_nv_fence(VkQueue _queue, NvFence *fence_out)
+{
+   VK_FROM_HANDLE(vk_queue, vk_queue, _queue);
+   struct nvk_queue *queue = container_of(vk_queue, struct nvk_queue, vk);
+   if (queue == NULL || fence_out == NULL || queue->exec_ctx == NULL ||
+       !nvkmd_nvgpu_x0_ctx_get_last_fence(queue->exec_ctx, fence_out))
+      return VK_NOT_READY;
+   return VK_SUCCESS;
+}
+
+uint32_t
+nvk_x0_queue_syncpoint_id(VkQueue _queue)
+{
+   VK_FROM_HANDLE(vk_queue, vk_queue, _queue);
+   struct nvk_queue *queue = container_of(vk_queue, struct nvk_queue, vk);
+   return queue != NULL && queue->exec_ctx != NULL
+      ? nvkmd_nvgpu_x0_ctx_syncpoint_id(queue->exec_ctx) : 0;
+}
+
+VkResult
+nvk_x0_queue_get_channel_error(VkQueue _queue,
+                               struct nvk_x0_channel_error *error_out)
+{
+   VK_FROM_HANDLE(vk_queue, vk_queue, _queue);
+   struct nvk_queue *queue = container_of(vk_queue, struct nvk_queue, vk);
+   if (queue == NULL || error_out == NULL || queue->exec_ctx == NULL)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   NvNotification notification = {0};
+   NvError error = {0};
+   Result rc = nvkmd_nvgpu_x0_ctx_get_error(queue->exec_ctx, &notification,
+                                             &error);
+   if (R_FAILED(rc))
+      return VK_ERROR_UNKNOWN;
+   memset(error_out, 0, sizeof(*error_out));
+   error_out->notification = notification.info32;
+   error_out->type = error.type;
+   memcpy(error_out->info, error.info, sizeof(error_out->info));
+   return VK_SUCCESS;
+}
+#endif

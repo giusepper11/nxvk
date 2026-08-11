@@ -19,6 +19,7 @@
  */
 #define NVGPU_HOST_SYNCPOINTA           0x0070
 #define NVGPU_HOST_SYNCPOINTB_OP_INCR   (1u << 0)
+#define NVGPU_HOST_SYNCPOINTB_WAIT_SWITCH (1u << 4)
 #define NVGPU_HOST_SYNCPOINTB_IDX_SHIFT 8
 
 /* GPU submit wait bound (us) */
@@ -31,6 +32,16 @@ gen_fence_cmdlist(uint32_t *cmds, uint32_t syncpt_id)
    cmds[1] = 0;
    cmds[2] = NVGPU_HOST_SYNCPOINTB_OP_INCR |
              (syncpt_id << NVGPU_HOST_SYNCPOINTB_IDX_SHIFT);
+   return 3;
+}
+
+static uint32_t
+gen_wait_cmdlist(uint32_t *cmds, const NvFence *fence)
+{
+   cmds[0] = 0x20000000u | (2u << 16) | (NVGPU_HOST_SYNCPOINTA >> 2);
+   cmds[1] = fence->value;
+   cmds[2] = NVGPU_HOST_SYNCPOINTB_WAIT_SWITCH |
+             (fence->id << NVGPU_HOST_SYNCPOINTB_IDX_SHIFT);
    return 3;
 }
 
@@ -209,6 +220,14 @@ nvkmd_nvgpu_create_exec_ctx(struct nvkmd_dev *_dev,
    if (result != VK_SUCCESS)
       goto fail_zcull;
 
+   result = nvkmd_dev_alloc_mapped_mem(&dev->base, log_obj,
+                                       NVKMD_NVGPU_SMALL_PAGE_SIZE_B, 0,
+                                       NVKMD_MEM_LOCAL, NVKMD_MEM_MAP_WR,
+                                       &ctx->x0_wait_mem);
+   if (result != VK_SUCCESS)
+      goto fail_fence;
+   ctx->x0_wait_cmds_addr = ctx->x0_wait_mem->va->addr;
+
    ctx->fence_cmds_dw = gen_fence_cmdlist(ctx->fence_mem->map,
                                           nvGpuChannelGetSyncpointId(&ctx->channel));
    ctx->fence_cmds_addr = ctx->fence_mem->va->addr;
@@ -218,12 +237,14 @@ nvkmd_nvgpu_create_exec_ctx(struct nvkmd_dev *_dev,
 
    result = nvkmd_nvgpu_warmup_channel(ctx, log_obj);
    if (result != VK_SUCCESS)
-      goto fail_fence;
+      goto fail_x0_wait;
 
    *ctx_out = &ctx->base;
 
    return VK_SUCCESS;
 
+fail_x0_wait:
+   nvkmd_mem_unref(ctx->x0_wait_mem);
 fail_fence:
    nvkmd_mem_unref(ctx->fence_mem);
 fail_zcull:
@@ -285,12 +306,65 @@ nvkmd_nvgpu_exec_ctx_destroy(struct nvkmd_ctx *_ctx)
    if (ctx->has_fence)
       nvFenceWait(&ctx->last_fence, NVGPU_SUBMIT_TIMEOUT_US);
 
+   nvkmd_mem_unref(ctx->x0_wait_mem);
    nvkmd_mem_unref(ctx->fence_mem);
    if (ctx->zcull_mem != NULL)
       nvkmd_mem_unref(ctx->zcull_mem);
    nvGpuChannelClose(&ctx->channel);
 
    FREE(ctx);
+}
+
+VkResult
+nvkmd_nvgpu_x0_ctx_wait_nv_fence(struct nvkmd_ctx *_ctx,
+                                  struct vk_object_base *log_obj,
+                                  const NvFence *fence)
+{
+   struct nvkmd_nvgpu_exec_ctx *ctx = nvkmd_nvgpu_exec_ctx(_ctx);
+   if (fence == NULL || fence->id == 0)
+      return vk_error(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   const uint32_t dw = gen_wait_cmdlist(ctx->x0_wait_mem->map, fence);
+   nvkmd_mem_sync_map_to_gpu(ctx->x0_wait_mem, 0, dw * 4);
+   Result rc = nvGpuChannelAppendEntry(&ctx->channel, ctx->x0_wait_cmds_addr,
+                                       dw, GPFIFO_ENTRY_NOT_MAIN |
+                                       GPFIFO_ENTRY_NO_PREFETCH, 0);
+   if (R_FAILED(rc)) {
+      return vk_errorf(log_obj, VK_ERROR_UNKNOWN,
+                       "X0 wait append failed: 0x%x", (unsigned)rc);
+   }
+   ctx->has_pending = true;
+   return VK_SUCCESS;
+}
+
+bool
+nvkmd_nvgpu_x0_ctx_get_last_fence(struct nvkmd_ctx *_ctx,
+                                   NvFence *fence_out)
+{
+   struct nvkmd_nvgpu_exec_ctx *ctx = nvkmd_nvgpu_exec_ctx(_ctx);
+   if (!ctx->has_fence)
+      return false;
+   *fence_out = ctx->last_fence;
+   return true;
+}
+
+uint32_t
+nvkmd_nvgpu_x0_ctx_syncpoint_id(struct nvkmd_ctx *_ctx)
+{
+   struct nvkmd_nvgpu_exec_ctx *ctx = nvkmd_nvgpu_exec_ctx(_ctx);
+   return nvGpuChannelGetSyncpointId(&ctx->channel);
+}
+
+Result
+nvkmd_nvgpu_x0_ctx_get_error(struct nvkmd_ctx *_ctx,
+                              NvNotification *notification_out,
+                              NvError *error_out)
+{
+   struct nvkmd_nvgpu_exec_ctx *ctx = nvkmd_nvgpu_exec_ctx(_ctx);
+   Result rc = nvGpuChannelGetErrorNotification(&ctx->channel,
+                                                notification_out);
+   if (R_FAILED(rc) || notification_out->info32 == 0)
+      return rc;
+   return nvGpuChannelGetErrorInfo(&ctx->channel, error_out);
 }
 
 static VkResult

@@ -68,6 +68,7 @@ struct nvkmd_nvgpu_mem {
    struct nvkmd_mem base;
 
    NvMap nvmap;
+   bool owns_cpu_storage;
 };
 
 NVKMD_DECL_SUBCLASS(mem, nvgpu);
@@ -88,6 +89,15 @@ VkResult nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *dev,
 VkResult nvkmd_nvgpu_import_dma_buf(struct nvkmd_dev *dev,
                                     struct vk_object_base *log_obj,
                                     int fd, struct nvkmd_mem **mem_out);
+
+/* Private X0 experiment hooks.  These are deliberately not Vulkan API. */
+VkResult nvkmd_nvgpu_import_nvmap(struct nvkmd_dev *dev,
+                                  struct vk_object_base *log_obj,
+                                  uint32_t id, uint64_t expected_size_B,
+                                  struct nvkmd_mem **mem_out);
+bool nvkmd_nvgpu_mem_get_nvmap_info(struct nvkmd_mem *mem,
+                                    uint32_t *id_out, uint32_t *handle_out,
+                                    uint64_t *size_out);
 
 struct nvkmd_nvgpu_va {
    struct nvkmd_va base;
@@ -114,6 +124,11 @@ struct nvkmd_nvgpu_exec_ctx {
    iova_t fence_cmds_addr;
    uint32_t fence_cmds_dw;
 
+   /* One private X0 cross-context wait push.  The harness waits F_DONE before
+    * rewriting it, so the GPU never observes a concurrently modified push. */
+   struct nvkmd_mem *x0_wait_mem;
+   iova_t x0_wait_cmds_addr;
+
    /* Whether pushbufs have been appended since the last kickoff, and the
     * completion fence returned by said kickoff.
     */
@@ -137,5 +152,15 @@ VkResult nvkmd_nvgpu_create_ctx(struct nvkmd_dev *dev,
                                 struct vk_object_base *log_obj,
                                 enum nvkmd_engines engines,
                                 struct nvkmd_ctx **ctx_out);
+
+VkResult nvkmd_nvgpu_x0_ctx_wait_nv_fence(struct nvkmd_ctx *ctx,
+                                           struct vk_object_base *log_obj,
+                                           const NvFence *fence);
+bool nvkmd_nvgpu_x0_ctx_get_last_fence(struct nvkmd_ctx *ctx,
+                                       NvFence *fence_out);
+uint32_t nvkmd_nvgpu_x0_ctx_syncpoint_id(struct nvkmd_ctx *ctx);
+Result nvkmd_nvgpu_x0_ctx_get_error(struct nvkmd_ctx *ctx,
+                                    NvNotification *notification_out,
+                                    NvError *error_out);
 
 #endif /* NVKMD_NVGPU_H */

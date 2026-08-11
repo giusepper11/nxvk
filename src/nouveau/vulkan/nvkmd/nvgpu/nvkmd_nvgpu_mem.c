@@ -34,6 +34,7 @@ create_mem_or_close_nvmap(struct nvkmd_nvgpu_dev *dev,
                           struct vk_object_base *log_obj,
                           enum nvkmd_mem_flags mem_flags,
                           NvMap *nvmap,
+                          bool owns_cpu_storage,
                           enum nvkmd_va_flags va_flags,
                           uint8_t pte_kind, uint64_t va_align_B,
                           struct nvkmd_mem **mem_out)
@@ -54,6 +55,7 @@ create_mem_or_close_nvmap(struct nvkmd_nvgpu_dev *dev,
    nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_nvgpu_mem_ops,
                   mem_flags, size_B, dev->base.pdev->bind_align_B);
    mem->nvmap = *nvmap;
+   mem->owns_cpu_storage = owns_cpu_storage;
 
    result = nvkmd_dev_alloc_va(&dev->base, log_obj,
                                va_flags, pte_kind,
@@ -78,7 +80,8 @@ fail_mem:
    FREE(mem);
 fail_nvmap:
    nvMapClose(nvmap);
-   align_free(cpu_addr);
+   if (owns_cpu_storage)
+      align_free(cpu_addr);
 
    return result;
 }
@@ -138,9 +141,55 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
                        "nvMapCreate() failed: 0x%x", (unsigned)rc);
    }
 
-   return create_mem_or_close_nvmap(dev, log_obj, flags, &nvmap,
+   return create_mem_or_close_nvmap(dev, log_obj, flags, &nvmap, true,
                                     0 /* va_flags */, pte_kind, va_align_B,
                                     mem_out);
+}
+
+VkResult
+nvkmd_nvgpu_import_nvmap(struct nvkmd_dev *_dev,
+                         struct vk_object_base *log_obj,
+                         uint32_t id, uint64_t expected_size_B,
+                         struct nvkmd_mem **mem_out)
+{
+   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_dev);
+   NvMap nvmap = {0};
+   Result rc = nvMapLoadRemote(&nvmap, id);
+   if (R_FAILED(rc)) {
+      return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "nvMapLoadRemote(id=%u) failed: 0x%x", id,
+                       (unsigned)rc);
+   }
+
+   if (nvmap.size != expected_size_B || nvmap.kind != NvKind_Pitch) {
+      const uint32_t actual_size = nvmap.size;
+      const unsigned actual_kind = (unsigned)nvmap.kind;
+      nvMapClose(&nvmap);
+      return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "NvMap metadata mismatch: size=%u expected=%" PRIu64
+                       " kind=%u", actual_size, expected_size_B, actual_kind);
+   }
+
+   return create_mem_or_close_nvmap(dev, log_obj,
+                                    NVKMD_MEM_LOCAL | NVKMD_MEM_SHARED,
+                                    &nvmap, false,
+                                    0 /* va_flags */, 0 /* pte_kind */,
+                                    _dev->pdev->bind_align_B, mem_out);
+}
+
+bool
+nvkmd_nvgpu_mem_get_nvmap_info(struct nvkmd_mem *_mem,
+                                uint32_t *id_out, uint32_t *handle_out,
+                                uint64_t *size_out)
+{
+   if (_mem == NULL || _mem->ops != &nvkmd_nvgpu_mem_ops)
+      return false;
+
+   const NvMap *nvmap = &nvkmd_nvgpu_mem(_mem)->nvmap;
+   *id_out = nvmap->id;
+   *handle_out = nvmap->handle;
+   *size_out = nvmap->size;
+   return true;
 }
 
 VkResult
@@ -161,7 +210,8 @@ nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
 
    void *cpu_addr = mem->nvmap.cpu_addr;
    nvMapClose(&mem->nvmap);
-   align_free(cpu_addr);
+   if (mem->owns_cpu_storage)
+      align_free(cpu_addr);
 
    FREE(mem);
 }
@@ -179,6 +229,8 @@ nvkmd_nvgpu_mem_map(struct nvkmd_mem *_mem,
     * can only succeed if it happens to match.
     */
    void *map = nvMapGetCpuAddr(&mem->nvmap);
+   if (map == NULL)
+      return vk_error(log_obj, VK_ERROR_MEMORY_MAP_FAILED);
    if ((map_flags & NVKMD_MEM_MAP_FIXED) && fixed_addr != map)
       return vk_error(log_obj, VK_ERROR_MEMORY_MAP_FAILED);
 

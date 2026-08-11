@@ -9,6 +9,10 @@
 #include "nvk_image.h"
 #include "nvk_physical_device.h"
 #include "nvkmd/nvkmd.h"
+#ifdef __SWITCH__
+#include "nvk_x0_interop.h"
+#include "nvkmd/nvgpu/nvkmd_nvgpu.h"
+#endif
 
 #include "util/u_atomic.h"
 
@@ -338,6 +342,61 @@ nvk_FreeMemory(VkDevice device,
 
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
+
+#ifdef __SWITCH__
+VkResult
+nvk_x0_get_memory_nvmap_info(VkDeviceMemory _mem,
+                             struct nvk_x0_nvmap_info *info)
+{
+   VK_FROM_HANDLE(nvk_device_memory, mem, _mem);
+   if (mem == NULL || info == NULL ||
+       !nvkmd_nvgpu_mem_get_nvmap_info(mem->mem, &info->id, &info->handle,
+                                       &info->size_B))
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   return VK_SUCCESS;
+}
+
+VkResult
+nvk_x0_import_nvmap_memory(VkDevice device,
+                           const struct nvk_x0_nvmap_info *info,
+                           uint32_t memory_type_index,
+                           VkDeviceMemory *memory_out)
+{
+   VK_FROM_HANDLE(nvk_device, dev, device);
+   struct nvk_physical_device *pdev = nvk_device_physical_mut(dev);
+   if (info == NULL || memory_out == NULL ||
+       memory_type_index >= ARRAY_SIZE(pdev->mem_types))
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   const VkMemoryType *type = &pdev->mem_types[memory_type_index];
+   /* Tegra exposes only host-visible memory types.  A remote NvMap has no CPU
+    * pointer in this device, so the private X0 import remains deliberately
+    * non-mappable even though it uses the owner's compatible type index. */
+
+   const VkMemoryAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = info->size_B,
+      .memoryTypeIndex = memory_type_index,
+   };
+   struct nvk_device_memory *mem =
+      vk_device_memory_create(&dev->vk, &alloc_info, NULL, sizeof(*mem));
+   if (mem == NULL)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   VkResult result = nvkmd_nvgpu_import_nvmap(dev->nvkmd, &dev->vk.base,
+                                              info->id, info->size_B,
+                                              &mem->mem);
+   if (result != VK_SUCCESS) {
+      vk_device_memory_destroy(&dev->vk, NULL, &mem->vk);
+      return result;
+   }
+
+   struct nvk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
+   p_atomic_add(&heap->used, mem->mem->size_B);
+   *memory_out = nvk_device_memory_to_handle(mem);
+   return VK_SUCCESS;
+}
+#endif
 
 VKAPI_ATTR VkResult VKAPI_CALL
 nvk_MapMemory2KHR(VkDevice device,
