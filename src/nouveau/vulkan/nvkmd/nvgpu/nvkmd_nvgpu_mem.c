@@ -34,6 +34,7 @@ create_mem_or_close_nvmap(struct nvkmd_nvgpu_dev *dev,
                           struct vk_object_base *log_obj,
                           enum nvkmd_mem_flags mem_flags,
                           NvMap *nvmap,
+                          bool owns_nvmap_ref,
                           bool owns_cpu_storage,
                           enum nvkmd_va_flags va_flags,
                           uint8_t pte_kind, uint64_t va_align_B,
@@ -55,6 +56,7 @@ create_mem_or_close_nvmap(struct nvkmd_nvgpu_dev *dev,
    nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_nvgpu_mem_ops,
                   mem_flags, size_B, dev->base.pdev->bind_align_B);
    mem->nvmap = *nvmap;
+   mem->owns_nvmap_ref = owns_nvmap_ref;
    mem->owns_cpu_storage = owns_cpu_storage;
 
    result = nvkmd_dev_alloc_va(&dev->base, log_obj,
@@ -79,7 +81,8 @@ fail_va:
 fail_mem:
    FREE(mem);
 fail_nvmap:
-   nvMapClose(nvmap);
+   if (owns_nvmap_ref)
+      nvMapClose(nvmap);
    if (owns_cpu_storage)
       align_free(cpu_addr);
 
@@ -141,7 +144,7 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
                        "nvMapCreate() failed: 0x%x", (unsigned)rc);
    }
 
-   return create_mem_or_close_nvmap(dev, log_obj, flags, &nvmap, true,
+   return create_mem_or_close_nvmap(dev, log_obj, flags, &nvmap, true, true,
                                     0 /* va_flags */, pte_kind, va_align_B,
                                     mem_out);
 }
@@ -149,30 +152,36 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
 VkResult
 nvkmd_nvgpu_import_nvmap(struct nvkmd_dev *_dev,
                          struct vk_object_base *log_obj,
-                         uint32_t id, uint64_t expected_size_B,
+                         uint32_t id, uint32_t handle,
+                         uint64_t expected_size_B,
                          struct nvkmd_mem **mem_out)
 {
    struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_dev);
-   NvMap nvmap = {0};
-   Result rc = nvMapLoadRemote(&nvmap, id);
-   if (R_FAILED(rc)) {
+   if (handle == UINT32_MAX || expected_size_B == 0 ||
+       expected_size_B > UINT32_MAX) {
       return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                       "nvMapLoadRemote(id=%u) failed: 0x%x", id,
-                       (unsigned)rc);
+                       "invalid borrowed NvMap metadata: id=%u handle=%u "
+                       "size=%" PRIu64, id, handle, expected_size_B);
    }
 
-   if (nvmap.size != expected_size_B || nvmap.kind != NvKind_Pitch) {
-      const uint32_t actual_size = nvmap.size;
-      const unsigned actual_kind = (unsigned)nvmap.kind;
-      nvMapClose(&nvmap);
-      return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                       "NvMap metadata mismatch: size=%u expected=%" PRIu64
-                       " kind=%u", actual_size, expected_size_B, actual_kind);
-   }
+   /* X0 runs both contexts in one process.  The nvmap handle is therefore
+    * already valid on the process-global /dev/nvmap fd and can be mapped into
+    * another /dev/nvhost-as-gpu address space directly.  FromId is for
+    * acquiring a separate reference to a remote object; Horizon rejects it
+    * for this already-owned same-process id.  This wrapper borrows the
+    * owner's reference and must never close it. */
+   NvMap nvmap = {
+      .has_init = true,
+      .is_cpu_cacheable = true,
+      .size = (uint32_t)expected_size_B,
+      .handle = handle,
+      .id = id,
+      .kind = NvKind_Pitch,
+   };
 
    return create_mem_or_close_nvmap(dev, log_obj,
                                     NVKMD_MEM_LOCAL | NVKMD_MEM_SHARED,
-                                    &nvmap, false,
+                                    &nvmap, false, false,
                                     0 /* va_flags */, 0 /* pte_kind */,
                                     _dev->pdev->bind_align_B, mem_out);
 }
@@ -209,7 +218,8 @@ nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
    nvkmd_va_free(mem->base.va);
 
    void *cpu_addr = mem->nvmap.cpu_addr;
-   nvMapClose(&mem->nvmap);
+   if (mem->owns_nvmap_ref)
+      nvMapClose(&mem->nvmap);
    if (mem->owns_cpu_storage)
       align_free(cpu_addr);
 

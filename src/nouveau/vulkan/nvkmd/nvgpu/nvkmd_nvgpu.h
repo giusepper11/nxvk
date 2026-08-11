@@ -68,6 +68,7 @@ struct nvkmd_nvgpu_mem {
    struct nvkmd_mem base;
 
    NvMap nvmap;
+   bool owns_nvmap_ref;
    bool owns_cpu_storage;
 };
 
@@ -93,7 +94,8 @@ VkResult nvkmd_nvgpu_import_dma_buf(struct nvkmd_dev *dev,
 /* Private X0 experiment hooks.  These are deliberately not Vulkan API. */
 VkResult nvkmd_nvgpu_import_nvmap(struct nvkmd_dev *dev,
                                   struct vk_object_base *log_obj,
-                                  uint32_t id, uint64_t expected_size_B,
+                                  uint32_t id, uint32_t handle,
+                                  uint64_t expected_size_B,
                                   struct nvkmd_mem **mem_out);
 bool nvkmd_nvgpu_mem_get_nvmap_info(struct nvkmd_mem *mem,
                                     uint32_t *id_out, uint32_t *handle_out,

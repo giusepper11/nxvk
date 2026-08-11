@@ -384,7 +384,8 @@ nvk_x0_import_nvmap_memory(VkDevice device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    VkResult result = nvkmd_nvgpu_import_nvmap(dev->nvkmd, &dev->vk.base,
-                                              info->id, info->size_B,
+                                              info->id, info->handle,
+                                              info->size_B,
                                               &mem->mem);
    if (result != VK_SUCCESS) {
       vk_device_memory_destroy(&dev->vk, NULL, &mem->vk);
